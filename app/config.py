@@ -1,0 +1,30 @@
+from __future__ import annotations
+
+import os
+
+
+def database_path() -> str:
+    return os.getenv("TOMATO_DATABASE_PATH", "data/tomato.sqlite3")
+
+
+def jwt_secret() -> str:
+    secret = os.getenv("TOMATO_JWT_SECRET")
+    if not secret:
+        raise RuntimeError("TOMATO_JWT_SECRET must be set.")
+    return secret
+
+
+def webhook_secret() -> str:
+    secret = os.getenv("TOMATO_WEBHOOK_SECRET")
+    if not secret:
+        raise RuntimeError("TOMATO_WEBHOOK_SECRET must be set.")
+    return secret
+
+
+def eval_enabled() -> bool:
+    value = os.getenv("TOMATO_ENABLE_EVAL", os.getenv("ENABLE_EVAL_HOOKS", "false"))
+    return value.lower() in {"1", "true", "yes", "on"}
+
+
+def worker_enabled() -> bool:
+    return os.getenv("TOMATO_WORKER_ENABLED", "true").lower() in {"1", "true", "yes", "on"}

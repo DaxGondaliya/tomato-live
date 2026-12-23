@@ -1,0 +1,28 @@
+services:
+  api:
+    build: .
+    command: ["uvicorn", "app.main:app", "--host", "0.0.0.0", "--port", "8000"]
+    ports:
+      - "8000:8000"
+    environment:
+      ENVIRONMENT: production
+      TOMATO_JWT_SECRET: ${TOMATO_JWT_SECRET:?Set TOMATO_JWT_SECRET in your environment}
+      TOMATO_WEBHOOK_SECRET: ${TOMATO_WEBHOOK_SECRET:?Set TOMATO_WEBHOOK_SECRET in your environment}
+      TOMATO_ENABLE_EVAL: ${TOMATO_ENABLE_EVAL:-false}
+      TOMATO_DATABASE_PATH: /var/lib/tomato/tomato.sqlite3
+      TOMATO_WORKER_ENABLED: "false"
+    volumes:
+      - tomato-data:/var/lib/tomato
+    restart: unless-stopped
+
+  dispatch-worker:
+    build: .
+    command: ["python", "-m", "app.worker"]
+    environment:
+      TOMATO_DATABASE_PATH: /var/lib/tomato/tomato.sqlite3
+    volumes:
+      - tomato-data:/var/lib/tomato
+    restart: unless-stopped
+
+volumes:
+  tomato-data:
