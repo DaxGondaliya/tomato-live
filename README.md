@@ -76,7 +76,7 @@ See [app/README_API.md](app/README_API.md) for request bodies, roles, webhook si
 
 ### Vercel (serverless deployment)
 
-Import `DaxGondaliya/tomato-live` as a FastAPI project with the repository root as the project root. Before deploying, configure a PostgreSQL integration (Neon is suitable) and enable Vercel Queues for the project. Use the pooled PostgreSQL connection URL; set it as `TOMATO_DATABASE_URL` (or expose it as `DATABASE_URL`/`POSTGRES_URL`). The application initializes its schema on startup.
+Import `DaxGondaliya/tomato-live` as a FastAPI project with the repository root as the project root. Before deploying, configure a PostgreSQL integration (Neon is suitable). Vercel Queues is currently in beta on all plans; the Python subscriber is registered in `pyproject.toml`. Use the pooled PostgreSQL connection URL; set it as `TOMATO_DATABASE_URL` (or expose it as `DATABASE_URL`/`POSTGRES_URL`). The application initializes its schema on startup.
 
 Set these environment variables in Vercel, never in source control:
 
@@ -90,7 +90,7 @@ Set these environment variables in Vercel, never in source control:
 | `TOMATO_DATABASE_URL` | Pooled PostgreSQL connection URL from the database integration |
 | `CRON_SECRET` | A separate randomly generated value for the outbox retry endpoint |
 
-Normal dispatch is queued as soon as an order becomes `READY`. The Vercel subscriber handles rider selection and schedules the 30-second offer timeout or five-second no-rider retry. A Vercel Cron schedule retries stranded outbox records every 15 minutes as a fallback; queue delivery, not Cron, is the normal dispatch path. The cron endpoint is protected by `CRON_SECRET`. Vercel Queues is a beta product, so confirm it is enabled for the selected account and review its current plan limits.
+Normal dispatch is queued as soon as an order becomes `READY`. The Vercel subscriber handles rider selection and schedules the 30-second offer timeout or five-second no-rider retry. A Vercel Cron schedule retries stranded outbox records every 15 minutes as a fallback; queue delivery, not Cron, is the normal dispatch path. The cron endpoint is protected by `CRON_SECRET`. Review Vercel's current Queues beta limits for the selected plan.
 
 After deployment, verify `/health`, `/docs`, evaluation actor creation, payment signing, rider offer acceptance, and SSE tracking from an incognito browser. SSE clients should reconnect because serverless function duration is bounded.
 
