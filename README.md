@@ -1,6 +1,6 @@
 # Tomato Live
 
-Order dispatch and live-tracking backend for the India AI Open 2026 brief. This repository contains a FastAPI API, a durable SQLite-backed dispatch worker, an SSE tracking endpoint, and a load simulator. It is an API project: **there is no hosted live API URL or frontend deployment at this time.** The public source repository is [github.com/DaxGondaliya/tomato-live](https://github.com/DaxGondaliya/tomato-live).
+Order dispatch and live-tracking backend for the India AI Open 2026 brief. This repository contains a FastAPI API, a durable dispatch queue, an SSE tracking endpoint, and a load simulator. Local development uses SQLite and an in-process worker; Vercel deployments use PostgreSQL and Vercel Queues. **There is no hosted live API URL until a deployment is completed and verified.** The public source repository is [github.com/DaxGondaliya/tomato-live](https://github.com/DaxGondaliya/tomato-live).
 
 ## Local setup
 
@@ -62,17 +62,39 @@ See [app/README_API.md](app/README_API.md) for request bodies, roles, webhook si
 | API, JWT roles, validation, consistent errors, OpenAPI | Implemented | Swagger UI at `/docs`; admin/customer/restaurant/rider roles |
 | Idempotent orders and paid-order state machine | Implemented | Amounts calculated by the API; order creation idempotency scoped to customer |
 | HMAC-signed payment webhook | Implemented | Raw-body signature verification, timestamp window, exact amount and event-ID replay checks |
-| Async dispatch and rider capacity | Implemented | Durable SQLite job table; transactional one-order/one-rider offers; 30-second expiry and 5 km candidate radius |
+| Async dispatch and rider capacity | Implemented | SQLite worker locally; Vercel Queues + PostgreSQL advisory locking in serverless deployments; durable outbox and 30-second offers |
 | Rider location and offline detection | Implemented | Current location is overwritten in place; riders silent for 60 seconds are excluded |
 | SSE tracking and ETA | Implemented | Persisted status/assignment events, live latest-location updates, approximate straight-line ETA |
 | Support and operations delay reasons | Implemented | Deterministic order/location/delay tools; no generative model or unsupported status claims |
 | Dispatch race/timeout tests | Implemented | `python -m pytest`; see `tests/test_api.py` |
 | 200-order / 100-rider simulator | Implemented | `scripts/simulate.py`; requires an active API and dispatch worker |
 | Two-order route batching, surge pricing, road-routing ETA | Not implemented | Explicitly outside the current feature set |
-| Production-scale multi-host location/queue backend | Not implemented | Current SQLite design targets a single host with a persistent local volume |
+| Multi-instance dispatch and persistence | Implemented in code; deployment pending | PostgreSQL with transaction-scoped advisory locks and Vercel Queues; location lookup uses indexed coordinate bounds, not PostGIS/Redis GEO |
 | Public live API deployment | Not deployed | `/docs` works when you start the API locally; no hosted URL is claimed |
 
 ## Deployment
+
+### Vercel (serverless deployment)
+
+Import `DaxGondaliya/tomato-live` as a FastAPI project with the repository root as the project root. Before deploying, configure a PostgreSQL integration (Neon is suitable) and enable Vercel Queues for the project. Use the pooled PostgreSQL connection URL; set it as `TOMATO_DATABASE_URL` (or expose it as `DATABASE_URL`/`POSTGRES_URL`). The application initializes its schema on startup.
+
+Set these environment variables in Vercel, never in source control:
+
+| Variable | Value |
+| --- | --- |
+| `ENVIRONMENT` | `production` |
+| `TOMATO_JWT_SECRET` | A newly generated random value of at least 32 bytes |
+| `TOMATO_WEBHOOK_SECRET` | The webhook secret supplied for the evaluation deployment |
+| `TOMATO_ENABLE_EVAL` | `true` for the isolated evaluation deployment |
+| `TOMATO_DISPATCH_BACKEND` | `vercel` |
+| `TOMATO_DATABASE_URL` | Pooled PostgreSQL connection URL from the database integration |
+| `CRON_SECRET` | A separate randomly generated value for the outbox retry endpoint |
+
+Normal dispatch is queued as soon as an order becomes `READY`. The Vercel subscriber handles rider selection and schedules the 30-second offer timeout or five-second no-rider retry. A Vercel Cron schedule retries stranded outbox records every 15 minutes as a fallback; queue delivery, not Cron, is the normal dispatch path. The cron endpoint is protected by `CRON_SECRET`. Vercel Queues is a beta product, so confirm it is enabled for the selected account and review its current plan limits.
+
+After deployment, verify `/health`, `/docs`, evaluation actor creation, payment signing, rider offer acceptance, and SSE tracking from an incognito browser. SSE clients should reconnect because serverless function duration is bounded.
+
+### Docker Compose (single-host deployment)
 
 Use Docker Compose on a host with Docker installed. Supply secrets through the host's environment or an untracked `.env` file, then run:
 
@@ -88,4 +110,5 @@ The API listens on port 8000; Compose runs the API and dispatch worker as separa
 ## AI usage log
 
 - **2026-12-24 — GitHub Copilot:** assisted with the initial backend, tests, simulator, and documentation; implementation and test results were reviewed in the development session.
+- **2026-12-24 — GitHub Copilot:** assisted with PostgreSQL/Vercel Queues deployment support and focused retry tests; no runtime external AI service is used.
 - **Runtime AI behavior:** none. `/api/support/ask` calls the named deterministic tools `lookup_order`, `lookup_rider_location`, and `classify_delay_reason`; responses are grounded in the database rather than generated by an external model.

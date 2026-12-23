@@ -57,7 +57,7 @@ The HMAC is SHA-256 over the exact raw request bytes prefixed with `<t>.`, using
 | `PICKED_UP -> DELIVERED` | Assigned rider | The order is picked up |
 | `PLACED -> CANCELLED` | The order's customer | Payment is still pending |
 
-Each `READY` transition creates a durable dispatch-queue job; the HTTP request never selects or waits for a rider. The worker serializes offer selection and acceptance with SQLite `BEGIN IMMEDIATE` transactions. An offer reserves one unit of rider capacity until accepted, cancelled, or expired. It expires after 30 seconds; an expired rider cannot accept it, and the worker tries the next nearest untried rider within 5 km. Riders may carry multiple active orders only up to their configured capacity.
+Each `READY` transition creates a durable dispatch-queue job; the HTTP request never selects or waits for a rider. Local workers serialize offer selection and acceptance with SQLite `BEGIN IMMEDIATE`; Vercel workers use PostgreSQL transaction-scoped advisory locks. Vercel Queues delivers dispatch work asynchronously, and the persisted outbox lets the protected Cron endpoint recover a failed publish. An offer reserves one unit of rider capacity until accepted, cancelled, or expired. It expires after 30 seconds; an expired rider cannot accept it, and the worker tries the next nearest untried rider within 5 km. Riders may carry multiple active orders only up to their configured capacity.
 
 `GET /api/riders/{id}/offers` returns `{"offers":[{"offer_id":"...","order_id":"..."}]}` for unexpired offers belonging to that rider.
 
@@ -86,6 +86,10 @@ python -m pytest
 
 Run the API and worker locally with `uvicorn app.main:app --reload` (the API runs the queue worker by default). To run a separate worker, set `TOMATO_WORKER_ENABLED=false` for the API and start `python -m app.worker` against the same database file. `python scripts/simulate.py --base-url http://127.0.0.1:8000` creates 200 orders and 100 moving riders.
 
-## Deployment and operational limits
+## Vercel deployment and operational limits
 
-Copy `.env.example` to `.env`, replace both secret placeholders with values supplied by your secret manager, then run `docker compose up --build`. Production startup requires a JWT secret of at least 32 bytes and a webhook signing secret. Configure the challenge-provided webhook key directly in the isolated evaluation deployment's secret settings; it is deliberately not stored in this repository. Set `TOMATO_ENABLE_EVAL=true` only on that evaluation deployment. The API and worker share a persistent SQLite WAL database volume; the database transaction is the cross-process coordination boundary. Back up that volume and monitor worker/API logs. For multi-host or higher write throughput, migrate the same transaction boundaries to PostgreSQL and the location index/nearest-rider query to PostGIS or Redis GEO before scaling beyond one shared SQLite volume.
+For a Vercel deployment, set `TOMATO_DISPATCH_BACKEND=vercel`, configure `TOMATO_DATABASE_URL` (or `DATABASE_URL`/`POSTGRES_URL`) to a pooled PostgreSQL URL, enable Vercel Queues, and set `CRON_SECRET`. Vercel initializes the schema on startup. The Vercel subscriber is declared in `pyproject.toml`; do not start the continuously polling local worker in a serverless function. Normal queue delivery is immediate; the configured 15-minute Cron only republishes stranded jobs.
+
+## Docker deployment
+
+Copy `.env.example` to `.env`, replace both secret placeholders with values supplied by your secret manager, then run `docker compose up --build`. Production startup requires a JWT secret of at least 32 bytes and a webhook signing secret. Configure the challenge-provided webhook key directly in the isolated evaluation deployment's secret settings; it is deliberately not stored in this repository. Set `TOMATO_ENABLE_EVAL=true` only on that evaluation deployment. The API and worker share a persistent SQLite WAL database volume; the database transaction is the cross-process coordination boundary. Back up that volume and monitor worker/API logs. The Vercel deployment uses PostgreSQL for multi-instance transactional state, but its current nearest-rider query still uses indexed coordinate bounds and Haversine distance rather than PostGIS or Redis GEO.

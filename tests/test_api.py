@@ -279,6 +279,126 @@ def test_timed_out_offer_is_reassigned_and_old_accept_is_rejected(api):
     assert next_offer["rider_id"] != first_offer["rider_id"]
 
 
+def test_worker_reassigns_expired_offer_without_accept_request(api):
+    client, actors, database = api
+    order = ready_order(client, actors, key="worker-timeout-key")
+    now = time.time()
+    assert process_one_job(database, now=now)
+
+    connection = connect(database)
+    try:
+        first_offer = connection.execute(
+            "SELECT * FROM offers WHERE order_id = ?", (order["id"],)
+        ).fetchone()
+    finally:
+        connection.close()
+    assert first_offer is not None
+
+    assert process_one_job(database, now=first_offer["expires_at"] + 1)
+    connection = connect(database)
+    try:
+        offers = connection.execute(
+            "SELECT * FROM offers WHERE order_id = ? ORDER BY created_at",
+            (order["id"],),
+        ).fetchall()
+    finally:
+        connection.close()
+    assert offers[0]["status"] == "EXPIRED"
+    assert offers[1]["status"] == "PENDING"
+    assert offers[1]["rider_id"] != offers[0]["rider_id"]
+
+
+def test_vercel_dispatch_publish_and_same_status_retry(api, monkeypatch):
+    client, actors, database = api
+    monkeypatch.setenv("TOMATO_DISPATCH_BACKEND", "vercel")
+    publications = []
+
+    def publish(order_id, idempotency_key, delay=0):
+        connection = connect(database)
+        try:
+            order = connection.execute(
+                "SELECT status FROM orders WHERE id = ?", (order_id,)
+            ).fetchone()
+            job = connection.execute(
+                "SELECT order_id FROM dispatch_jobs WHERE order_id = ?", (order_id,)
+            ).fetchone()
+        finally:
+            connection.close()
+        assert order["status"] == "READY"
+        assert job is not None
+        publications.append((order_id, idempotency_key, delay))
+
+    monkeypatch.setattr("app.main.publish_dispatch", publish)
+    order = create_order(client, actors, "vercel-queue-order").json()
+    assert send_payment(client, order).status_code == 200
+    headers = {"Authorization": f"Bearer {actors['restaurants'][0]['token']}"}
+
+    first = client.post(
+        f"/api/orders/{order['id']}/status",
+        headers=headers,
+        json={"status": "READY"},
+    )
+    retry = client.post(
+        f"/api/orders/{order['id']}/status",
+        headers=headers,
+        json={"status": "READY"},
+    )
+
+    assert first.status_code == retry.status_code == 200
+    assert publications == [
+        (order["id"], f"dispatch-ready:{order['id']}", 0),
+        (order["id"], f"dispatch-ready:{order['id']}", 0),
+    ]
+
+
+def test_dispatch_outbox_retries_failed_queue_publish(api, monkeypatch):
+    client, actors, database = api
+    monkeypatch.setenv("TOMATO_DISPATCH_BACKEND", "vercel")
+    monkeypatch.setenv("CRON_SECRET", "cron-test-secret")
+
+    def fail_publish(*_args, **_kwargs):
+        raise RuntimeError("queue unavailable")
+
+    monkeypatch.setattr("app.main.publish_dispatch", fail_publish)
+    order = create_order(client, actors, "vercel-outbox-order").json()
+    assert send_payment(client, order).status_code == 200
+    restaurant_headers = {
+        "Authorization": f"Bearer {actors['restaurants'][0]['token']}"
+    }
+    response = client.post(
+        f"/api/orders/{order['id']}/status",
+        headers=restaurant_headers,
+        json={"status": "READY"},
+    )
+    assert response.status_code == 503
+    assert response.json()["error"]["code"] == "dispatch_queue_unavailable"
+
+    assert client.post("/api/internal/dispatch/outbox").status_code == 401
+    publications = []
+    monkeypatch.setattr(
+        "app.queueing.publish_dispatch",
+        lambda order_id, key, delay=0: publications.append((order_id, key, delay)),
+    )
+    outbox = client.post(
+        "/api/internal/dispatch/outbox",
+        headers={"Authorization": "Bearer cron-test-secret"},
+    )
+    assert outbox.status_code == 200
+    assert outbox.json() == {"published": 1}
+    assert publications == [
+        (order["id"], f"dispatch-outbox:{order['id']}:0", 0)
+    ]
+    connection = connect(database)
+    try:
+        job = connection.execute(
+            "SELECT published_at FROM dispatch_jobs WHERE order_id = ?",
+            (order["id"],),
+        ).fetchone()
+    finally:
+        connection.close()
+    assert job["published_at"] is not None
+
+
 def _accept_result(rider_id, offer_id, database):
     try:
         accept_offer(rider_id, offer_id, path=database)

@@ -2,12 +2,18 @@ from __future__ import annotations
 
 import asyncio
 import math
-import sqlite3
 import time
 import uuid
 from dataclasses import dataclass
+from typing import Any
 
-from app.db import connect, record_tracking_event, transaction
+from app.db import (
+    DatabaseConnection,
+    acquire_dispatch_lock,
+    connect,
+    record_tracking_event,
+    transaction,
+)
 
 
 DISPATCH_RADIUS_METERS = 5_000
@@ -37,10 +43,10 @@ def distance_meters(lat1: float, lng1: float, lat2: float, lng2: float) -> float
 
 
 def _next_rider(
-    connection: sqlite3.Connection,
-    order: sqlite3.Row,
+    connection: DatabaseConnection,
+    order: Any,
     now: float,
-) -> sqlite3.Row | None:
+) -> Any | None:
     restaurant = connection.execute(
         "SELECT lat, lng FROM users WHERE id = ?", (order["restaurant_id"],)
     ).fetchone()
@@ -104,11 +110,16 @@ def _next_rider(
     return min(pool, key=lambda candidate: candidate[0])[1]
 
 
-def process_one_job(path: str | None = None, now: float | None = None) -> bool:
+def process_one_job(
+    path: str | None = None,
+    now: float | None = None,
+    order_id: str | None = None,
+) -> bool:
     timestamp = now if now is not None else time.time()
     connection = connect(path)
     try:
         with transaction(connection):
+            acquire_dispatch_lock(connection)
             expired = connection.execute(
                 """SELECT DISTINCT order_id FROM offers
                    WHERE status = 'PENDING' AND expires_at <= ?""",
@@ -121,16 +132,25 @@ def process_one_job(path: str | None = None, now: float | None = None) -> bool:
             )
             for offer in expired:
                 connection.execute(
-                    """INSERT OR IGNORE INTO dispatch_jobs (order_id, available_at)
-                       SELECT id, ? FROM orders WHERE id = ? AND status = 'READY'""",
+                    """INSERT INTO dispatch_jobs (order_id, available_at)
+                       SELECT id, ? FROM orders WHERE id = ? AND status = 'READY'
+                       ON CONFLICT (order_id) DO NOTHING""",
                     (timestamp, offer["order_id"]),
                 )
 
-            job = connection.execute(
-                """SELECT j.order_id, j.attempts, o.restaurant_id, o.status
+            query = """SELECT j.order_id, j.attempts, o.restaurant_id, o.status
                    FROM dispatch_jobs j JOIN orders o ON o.id = j.order_id
-                   WHERE j.available_at <= ? ORDER BY j.available_at LIMIT 1""",
-                (timestamp,),
+                   WHERE j.available_at <= ?"""
+            parameters: tuple[object, ...] = (timestamp,)
+            if order_id is not None:
+                query += " AND j.order_id = ?"
+                parameters += (order_id,)
+            query += " ORDER BY j.available_at LIMIT 1"
+            if connection.is_postgres:
+                query += " FOR UPDATE OF j SKIP LOCKED"
+            job = connection.execute(
+                query,
+                parameters,
             ).fetchone()
             if job is None:
                 return False
@@ -189,6 +209,7 @@ def accept_offer(
     result: dict[str, str] | None = None
     try:
         with transaction(connection):
+            acquire_dispatch_lock(connection)
             offer = connection.execute(
                 "SELECT * FROM offers WHERE id = ?", (offer_id,)
             ).fetchone()
@@ -201,8 +222,9 @@ def accept_offer(
                     "UPDATE offers SET status = 'EXPIRED' WHERE id = ?", (offer_id,)
                 )
                 connection.execute(
-                    """INSERT OR IGNORE INTO dispatch_jobs (order_id, available_at)
-                       SELECT id, ? FROM orders WHERE id = ? AND status = 'READY'""",
+                    """INSERT INTO dispatch_jobs (order_id, available_at)
+                       SELECT id, ? FROM orders WHERE id = ? AND status = 'READY'
+                       ON CONFLICT (order_id) DO NOTHING""",
                     (timestamp, offer["order_id"]),
                 )
                 failure = DispatchFailure("offer_expired", "The 30-second offer has expired.")
@@ -226,8 +248,8 @@ def accept_offer(
                         "UPDATE offers SET status = 'EXPIRED' WHERE id = ?", (offer_id,)
                     )
                     connection.execute(
-                        """INSERT OR IGNORE INTO dispatch_jobs (order_id, available_at)
-                           VALUES (?, ?)""",
+                        """INSERT INTO dispatch_jobs (order_id, available_at)
+                           VALUES (?, ?) ON CONFLICT (order_id) DO NOTHING""",
                         (order["id"], timestamp),
                     )
                     failure = DispatchFailure(
@@ -244,8 +266,8 @@ def accept_offer(
                             "UPDATE offers SET status = 'EXPIRED' WHERE id = ?", (offer_id,)
                         )
                         connection.execute(
-                            """INSERT OR IGNORE INTO dispatch_jobs (order_id, available_at)
-                               VALUES (?, ?)""",
+                            """INSERT INTO dispatch_jobs (order_id, available_at)
+                               VALUES (?, ?) ON CONFLICT (order_id) DO NOTHING""",
                             (order["id"], timestamp),
                         )
                         failure = DispatchFailure(

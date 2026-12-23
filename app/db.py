@@ -2,12 +2,13 @@ from __future__ import annotations
 
 import json
 import os
+import re
 import sqlite3
 from contextlib import contextmanager
 from pathlib import Path
-from typing import Any, Iterator
+from typing import Any, Iterator, Sequence
 
-from app.config import database_path
+from app.config import database_path, database_url
 
 
 SCHEMA = """
@@ -60,7 +61,8 @@ CREATE TABLE IF NOT EXISTS dispatch_jobs (
     order_id TEXT PRIMARY KEY REFERENCES orders(id),
     available_at REAL NOT NULL,
     attempts INTEGER NOT NULL DEFAULT 0,
-    last_error TEXT
+    last_error TEXT,
+    published_at REAL
 );
 CREATE INDEX IF NOT EXISTS idx_dispatch_jobs_due ON dispatch_jobs(available_at);
 CREATE TABLE IF NOT EXISTS offers (
@@ -89,36 +91,113 @@ CREATE TABLE IF NOT EXISTS tracking_events (
 CREATE INDEX IF NOT EXISTS idx_tracking_order_id ON tracking_events(order_id, id);
 """
 
+POSTGRES_SCHEMA = re.sub(r"\bREAL\b", "DOUBLE PRECISION", SCHEMA).replace(
+    "INTEGER PRIMARY KEY AUTOINCREMENT", "BIGSERIAL PRIMARY KEY"
+)
 
-def connect(path: str | None = None) -> sqlite3.Connection:
+
+class DatabaseConnection:
+    def __init__(self, raw: Any, dialect: str):
+        self.raw = raw
+        self.dialect = dialect
+
+    @property
+    def is_postgres(self) -> bool:
+        return self.dialect == "postgres"
+
+    def execute(self, statement: str, parameters: Sequence[Any] = ()):
+        if self.is_postgres:
+            statement = statement.replace("?", "%s")
+        return self.raw.execute(statement, parameters)
+
+    def close(self) -> None:
+        self.raw.close()
+
+    def commit(self) -> None:
+        self.raw.commit()
+
+    def rollback(self) -> None:
+        self.raw.rollback()
+
+
+def acquire_dispatch_lock(connection: DatabaseConnection) -> None:
+    if connection.is_postgres:
+        connection.execute("SELECT pg_advisory_xact_lock(17009, 1)")
+
+
+def acquire_idempotency_lock(
+    connection: DatabaseConnection, customer_id: str, key: str
+) -> None:
+    if connection.is_postgres:
+        connection.execute(
+            "SELECT pg_advisory_xact_lock(hashtextextended(?, 0))",
+            (f"{customer_id}:{key}",),
+        )
+
+
+def connect(path: str | None = None) -> DatabaseConnection:
+    target_url = database_url()
+    if path is None and target_url:
+        import psycopg
+        from psycopg.rows import dict_row
+
+        raw = psycopg.connect(target_url, autocommit=True, row_factory=dict_row)
+        return DatabaseConnection(raw, "postgres")
+    if path is None and os.getenv("VERCEL") == "1":
+        raise RuntimeError(
+            "Set TOMATO_DATABASE_URL, DATABASE_URL, or POSTGRES_URL for Vercel."
+        )
+
     target = path or database_path()
     if target != ":memory:":
         Path(target).parent.mkdir(parents=True, exist_ok=True)
-    connection = sqlite3.connect(
+    raw = sqlite3.connect(
         target,
         timeout=15,
         isolation_level=None,
         check_same_thread=False,
     )
-    connection.row_factory = sqlite3.Row
-    connection.execute("PRAGMA foreign_keys = ON")
-    connection.execute("PRAGMA busy_timeout = 15000")
-    return connection
+    raw.row_factory = sqlite3.Row
+    raw.execute("PRAGMA foreign_keys = ON")
+    raw.execute("PRAGMA busy_timeout = 15000")
+    return DatabaseConnection(raw, "sqlite")
 
 
 def initialize_database(path: str | None = None) -> None:
     connection = connect(path)
     try:
-        connection.execute("PRAGMA journal_mode = WAL")
-        connection.executescript(SCHEMA)
+        if connection.is_postgres:
+            with connection.raw.transaction():
+                for statement in POSTGRES_SCHEMA.split(";"):
+                    if statement.strip():
+                        connection.execute(statement)
+                connection.execute(
+                    "ALTER TABLE dispatch_jobs ADD COLUMN IF NOT EXISTS published_at DOUBLE PRECISION"
+                )
+        else:
+            connection.execute("PRAGMA journal_mode = WAL")
+            connection.raw.executescript(SCHEMA)
+            columns = {
+                row["name"]
+                for row in connection.execute("PRAGMA table_info(dispatch_jobs)").fetchall()
+            }
+            if "published_at" not in columns:
+                connection.execute(
+                    "ALTER TABLE dispatch_jobs ADD COLUMN published_at REAL"
+                )
     finally:
         connection.close()
 
 
 @contextmanager
 def transaction(
-    connection: sqlite3.Connection, mode: str = "IMMEDIATE"
-) -> Iterator[sqlite3.Connection]:
+    connection: DatabaseConnection, mode: str = "IMMEDIATE"
+) -> Iterator[DatabaseConnection]:
+    if connection.is_postgres:
+        with connection.raw.transaction():
+            yield connection
+        return
+
     connection.execute(f"BEGIN {mode}")
     try:
         yield connection
@@ -137,7 +216,7 @@ def json_object(value: str) -> dict[str, Any]:
 
 
 def record_tracking_event(
-    connection: sqlite3.Connection,
+    connection: DatabaseConnection,
     order_id: str,
     event_type: str,
     payload: dict[str, Any],

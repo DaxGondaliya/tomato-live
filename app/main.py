@@ -7,7 +7,6 @@ import json
 import logging
 import os
 import re
-import sqlite3
 import time
 import uuid
 from contextlib import asynccontextmanager
@@ -23,14 +22,24 @@ from starlette.exceptions import HTTPException as StarletteHTTPException
 
 from app.auth import create_token, get_actor, require_role, verify_password
 from app.config import (
-    database_path,
+    cron_secret,
+    database_url,
+    dispatch_backend,
     eval_enabled,
     jwt_secret,
     webhook_secret,
     worker_enabled,
 )
-from app.db import connect, initialize_database, record_tracking_event, transaction
+from app.db import (
+    DatabaseConnection,
+    acquire_idempotency_lock,
+    connect,
+    initialize_database,
+    record_tracking_event,
+    transaction,
+)
 from app.dispatch import DispatchFailure, accept_offer, dispatch_worker, distance_meters
+from app.queueing import publish_dispatch, publish_due_dispatch_jobs
 from app.support import classify_delay_reason, delay_explanation
 
 logger = logging.getLogger(__name__)
@@ -116,11 +125,11 @@ def _cents(amount: Decimal) -> int:
     return int(amount * 100)
 
 
-def _total(order: sqlite3.Row) -> float:
+def _total(order: Any) -> float:
     return round(order["total_cents"] / 100, 2)
 
 
-def _order_json(order: sqlite3.Row) -> dict[str, Any]:
+def _order_json(order: Any) -> dict[str, Any]:
     return {
         "id": order["id"],
         "status": order["status"],
@@ -133,14 +142,19 @@ def _order_json(order: sqlite3.Row) -> dict[str, Any]:
     }
 
 
-def _get_order(connection: sqlite3.Connection, order_id: str) -> sqlite3.Row:
-    order = connection.execute("SELECT * FROM orders WHERE id = ?", (order_id,)).fetchone()
+def _get_order(
+    connection: DatabaseConnection, order_id: str, lock: bool = False
+) -> Any:
+    query = "SELECT * FROM orders WHERE id = ?"
+    if lock and connection.is_postgres:
+        query += " FOR UPDATE"
+    order = connection.execute(query, (order_id,)).fetchone()
     if order is None:
         raise _error(404, "order_not_found", "The requested order does not exist.")
     return order
 
 
-def _can_read_order(actor: dict[str, Any], order: sqlite3.Row) -> bool:
+def _can_read_order(actor: dict[str, Any], order: Any) -> bool:
     return (
         actor["role"] == "admin"
         or (actor["role"] == "customer" and actor["id"] == order["customer_id"])
@@ -149,13 +163,13 @@ def _can_read_order(actor: dict[str, Any], order: sqlite3.Row) -> bool:
     )
 
 
-def _require_order_access(actor: dict[str, Any], order: sqlite3.Row) -> None:
+def _require_order_access(actor: dict[str, Any], order: Any) -> None:
     if not _can_read_order(actor, order):
         raise _error(404, "order_not_found", "The requested order does not exist.")
 
 
 def _eta_seconds(
-    connection: sqlite3.Connection, order: sqlite3.Row, rider: sqlite3.Row
+    connection: DatabaseConnection, order: Any, rider: Any
 ) -> int | None:
     if (
         order["delivery_lat"] is None
@@ -193,7 +207,7 @@ def _eta_seconds(
 
 
 def _tracking_snapshot(
-    connection: sqlite3.Connection, order: sqlite3.Row
+    connection: DatabaseConnection, order: Any
 ) -> dict[str, Any]:
     rider_json = None
     eta = None
@@ -221,7 +235,7 @@ def _tracking_snapshot(
 
 
 def _create_actor(
-    connection: sqlite3.Connection,
+    connection: DatabaseConnection,
     role: str,
     lat: float,
     lng: float,
@@ -253,12 +267,23 @@ def create_app(start_worker: bool = True) -> FastAPI:
     @asynccontextmanager
     async def lifespan(_: FastAPI):
         configured_jwt_secret = jwt_secret()
-        if os.getenv("ENVIRONMENT") == "production" and len(configured_jwt_secret.encode()) < 32:
+        if (
+            os.getenv("ENVIRONMENT") == "production" or os.getenv("VERCEL") == "1"
+        ) and len(configured_jwt_secret.encode()) < 32:
             raise RuntimeError("TOMATO_JWT_SECRET must contain at least 32 bytes in production.")
+        if dispatch_backend() not in {"local", "vercel"}:
+            raise RuntimeError("TOMATO_DISPATCH_BACKEND must be 'local' or 'vercel'.")
+        if os.getenv("VERCEL") == "1":
+            if dispatch_backend() != "vercel":
+                raise RuntimeError("Vercel deployments must use TOMATO_DISPATCH_BACKEND=vercel.")
+            if not database_url():
+                raise RuntimeError(
+                    "Set TOMATO_DATABASE_URL, DATABASE_URL, or POSTGRES_URL for Vercel."
+                )
         webhook_secret()
-        initialize_database(database_path())
+        initialize_database()
         task = None
-        if start_worker and worker_enabled():
+        if start_worker and worker_enabled() and dispatch_backend() != "vercel":
             task = asyncio.create_task(dispatch_worker(), name="tomato-dispatch-worker")
         try:
             yield
@@ -274,7 +299,7 @@ def create_app(start_worker: bool = True) -> FastAPI:
         title="Tomato Live API",
         description=(
             "Transactional order, payment, dispatch, and live tracking API. "
-            "Dispatch is performed by a durable asynchronous SQLite queue."
+            "Dispatch is performed by a durable asynchronous queue."
         ),
         version="1.0.0",
         docs_url="/docs",
@@ -411,6 +436,7 @@ def create_app(start_worker: bool = True) -> FastAPI:
         connection = connect()
         try:
             with transaction(connection):
+                acquire_idempotency_lock(connection, actor["id"], idempotency_key)
                 prior = connection.execute(
                     """SELECT request_hash, order_id FROM idempotency_records
                        WHERE customer_id = ? AND idempotency_key = ?""",
@@ -511,15 +537,18 @@ def create_app(start_worker: bool = True) -> FastAPI:
                     "SELECT 1 FROM payment_events WHERE id = ?", (body.id,)
                 ).fetchone():
                     raise _error(409, "webhook_replay", "This payment event has already been processed.")
-                order = _get_order(connection, body.data.order_id)
+                order = _get_order(connection, body.data.order_id, lock=True)
                 if _cents(body.data.amount) != order["total_cents"]:
                     raise _error(422, "payment_amount_mismatch", "The payment amount does not match the order total.")
                 if order["status"] == "CANCELLED":
                     raise _error(409, "order_cancelled", "A cancelled order cannot be paid.")
-                connection.execute(
-                    "INSERT INTO payment_events (id, body_hash, received_at) VALUES (?, ?, ?)",
+                inserted_event = connection.execute(
+                    """INSERT INTO payment_events (id, body_hash, received_at)
+                       VALUES (?, ?, ?) ON CONFLICT (id) DO NOTHING RETURNING id""",
                     (body.id, event_hash, time.time()),
-                )
+                ).fetchone()
+                if inserted_event is None:
+                    raise _error(409, "webhook_replay", "This payment event has already been processed.")
                 if order["payment_status"] != "PAID":
                     connection.execute(
                         """UPDATE orders SET payment_status = 'PAID',
@@ -551,10 +580,13 @@ def create_app(start_worker: bool = True) -> FastAPI:
         body: OrderStatusRequest,
         actor: dict[str, Any] = Depends(get_actor),
     ) -> dict[str, Any]:
+        enqueue_dispatch = False
         connection = connect()
         try:
             with transaction(connection):
-                order = _get_order(connection, order_id)
+                if body.status == "READY" and connection.is_postgres:
+                    connection.execute("SELECT pg_advisory_xact_lock(17009, 1)")
+                order = _get_order(connection, order_id, lock=True)
                 if not _can_read_order(actor, order):
                     raise _error(404, "order_not_found", "The requested order does not exist.")
                 target = body.status
@@ -574,7 +606,9 @@ def create_app(start_worker: bool = True) -> FastAPI:
                         actor["role"] == "restaurant" and actor["id"] != order["restaurant_id"]
                     ):
                         raise _error(403, "forbidden", "Only the order's restaurant may mark it ready.")
-                    if order["status"] != "ACCEPTED" or order["payment_status"] != "PAID":
+                    if order["status"] != "READY" and (
+                        order["status"] != "ACCEPTED" or order["payment_status"] != "PAID"
+                    ):
                         raise _error(409, "invalid_transition", "Only a paid, accepted order can become ready.")
                 elif target in {"PICKED_UP", "DELIVERED"}:
                     if actor["role"] not in {"rider", "admin"} or (
@@ -589,42 +623,74 @@ def create_app(start_worker: bool = True) -> FastAPI:
                             f"An order must be {required} before it can become {target}.",
                         )
                 if order["status"] == target:
-                    return _order_json(order)
-
-                now = time.time()
-                timestamp_column = {
-                    "READY": "ready_at",
-                    "PICKED_UP": "picked_up_at",
-                    "DELIVERED": "delivered_at",
-                    "CANCELLED": "cancelled_at",
-                }[target]
-                connection.execute(
-                    f"UPDATE orders SET status = ?, {timestamp_column} = ? WHERE id = ?",
-                    (target, now, order_id),
-                )
-                if target == "READY":
+                    response = _order_json(order)
+                    enqueue_dispatch = target == "READY"
+                else:
+                    now = time.time()
+                    timestamp_column = {
+                        "READY": "ready_at",
+                        "PICKED_UP": "picked_up_at",
+                        "DELIVERED": "delivered_at",
+                        "CANCELLED": "cancelled_at",
+                    }[target]
                     connection.execute(
-                        """INSERT OR IGNORE INTO dispatch_jobs (order_id, available_at)
-                           VALUES (?, ?)""",
-                        (order_id, now),
+                        f"UPDATE orders SET status = ?, {timestamp_column} = ? WHERE id = ?",
+                        (target, now, order_id),
                     )
-                elif target == "CANCELLED":
-                    connection.execute(
-                        "UPDATE offers SET status = 'CANCELLED' WHERE order_id = ? AND status = 'PENDING'",
-                        (order_id,),
+                    if target == "READY":
+                        connection.execute(
+                            """INSERT INTO dispatch_jobs (order_id, available_at)
+                               VALUES (?, ?) ON CONFLICT (order_id) DO NOTHING""",
+                            (order_id, now),
+                        )
+                        enqueue_dispatch = True
+                    elif target == "CANCELLED":
+                        connection.execute(
+                            "UPDATE offers SET status = 'CANCELLED' WHERE order_id = ? AND status = 'PENDING'",
+                            (order_id,),
+                        )
+                        connection.execute("DELETE FROM dispatch_jobs WHERE order_id = ?", (order_id,))
+                    record_tracking_event(
+                        connection,
+                        order_id,
+                        "status",
+                        {"status": target},
+                        now,
                     )
-                    connection.execute("DELETE FROM dispatch_jobs WHERE order_id = ?", (order_id,))
-                record_tracking_event(
-                    connection,
-                    order_id,
-                    "status",
-                    {"status": target},
-                    now,
-                )
-                response = _order_json(_get_order(connection, order_id))
+                    response = _order_json(_get_order(connection, order_id))
         finally:
             connection.close()
+        if enqueue_dispatch and dispatch_backend() == "vercel":
+            try:
+                publish_dispatch(order_id, f"dispatch-ready:{order_id}")
+            except Exception as exc:
+                logger.exception("Failed to publish dispatch job for order %s", order_id)
+                raise _error(
+                    503,
+                    "dispatch_queue_unavailable",
+                    "The order is READY but dispatch could not be queued. Retry this status request.",
+                ) from exc
+            connection = connect()
+            try:
+                with transaction(connection):
+                    connection.execute(
+                        "UPDATE dispatch_jobs SET published_at = ? WHERE order_id = ?",
+                        (time.time(), order_id),
+                    )
+            finally:
+                connection.close()
         return response
+
+    @app.post("/api/internal/dispatch/outbox")
+    def dispatch_outbox(
+        authorization: str | None = Header(default=None, alias="Authorization"),
+    ) -> dict[str, int]:
+        secret = cron_secret()
+        if dispatch_backend() != "vercel" or not secret:
+            raise _error(404, "not_found", "The dispatch outbox is not enabled.")
+        if not hmac.compare_digest(authorization or "", f"Bearer {secret}"):
+            raise _error(401, "unauthorized", "A valid cron authorization header is required.")
+        return {"published": publish_due_dispatch_jobs()}
 
     @app.post("/api/riders/{rider_id}/location")
     def update_location(
