@@ -89,6 +89,15 @@ def ready_order(client, actors, key="ready-key"):
     return order
 
 
+def test_root_redirects_to_api_docs(api):
+    client, _, _ = api
+    response = client.get("/", follow_redirects=False)
+
+    assert response.status_code == 307
+    assert response.headers["location"] == "/docs"
+    assert client.get(response.headers["location"]).status_code == 200
+
+
 def test_idempotency_payment_and_state_transitions(api):
     client, actors, database = api
     assert client.get("/docs").status_code == 200
