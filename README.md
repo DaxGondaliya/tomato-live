@@ -1,6 +1,6 @@
 # Tomato Live
 
-Order dispatch and live-tracking backend for the India AI Open 2026 brief. This repository contains a FastAPI API, a durable dispatch queue, an SSE tracking endpoint, and a load simulator. Local development uses SQLite and an in-process worker; Vercel deployments use PostgreSQL and Vercel Queues. **There is no hosted live API URL until a deployment is completed and verified.** The public source repository is [github.com/DaxGondaliya/tomato-live](https://github.com/DaxGondaliya/tomato-live).
+Order dispatch and live-tracking backend for the India AI Open 2026 brief. This repository contains a FastAPI API, a durable dispatch queue, an SSE tracking endpoint, and a load simulator. Local development uses SQLite and an in-process worker; Vercel deployments use PostgreSQL and Vercel Queues. The verified production API is [tomato-live-weld.vercel.app](https://tomato-live-weld.vercel.app), with Swagger UI at [tomato-live-weld.vercel.app/docs](https://tomato-live-weld.vercel.app/docs). The public source repository is [github.com/DaxGondaliya/tomato-live](https://github.com/DaxGondaliya/tomato-live).
 
 ## Local setup
 
@@ -69,8 +69,8 @@ See [app/README_API.md](app/README_API.md) for request bodies, roles, webhook si
 | Dispatch race/timeout tests | Implemented | `python -m pytest`; see `tests/test_api.py` |
 | 200-order / 100-rider simulator | Implemented | `scripts/simulate.py`; requires an active API and dispatch worker |
 | Two-order route batching, surge pricing, road-routing ETA | Not implemented | Explicitly outside the current feature set |
-| Multi-instance dispatch and persistence | Implemented in code; deployment pending | PostgreSQL with transaction-scoped advisory locks and Vercel Queues; location lookup uses indexed coordinate bounds, not PostGIS/Redis GEO |
-| Public live API deployment | Not deployed | `/docs` works when you start the API locally; no hosted URL is claimed |
+| Multi-instance dispatch and persistence | Deployed | Neon PostgreSQL with transaction-scoped advisory locks and Vercel Queues; location lookup uses indexed coordinate bounds, not PostGIS/Redis GEO |
+| Public live API deployment | Deployed and verified | Production health, OpenAPI, idempotency, signed payment, rider dispatch/acceptance, and SSE location/ETA smoke checks passed |
 
 ## Deployment
 
@@ -87,7 +87,7 @@ Set these environment variables in Vercel, never in source control:
 | `TOMATO_WEBHOOK_SECRET` | The webhook secret supplied for the evaluation deployment |
 | `TOMATO_ENABLE_EVAL` | `true` for the isolated evaluation deployment |
 | `TOMATO_DISPATCH_BACKEND` | `vercel` |
-| `TOMATO_DATABASE_URL` | Pooled PostgreSQL connection URL from the database integration |
+| `TOMATO_DATABASE_URL` or `DATABASE_URL` | Pooled PostgreSQL connection URL from the database integration |
 | `CRON_SECRET` | A separate randomly generated value for the outbox retry endpoint |
 
 Normal dispatch is queued as soon as an order becomes `READY`. The Vercel subscriber handles rider selection and schedules the 30-second offer timeout or five-second no-rider retry. A daily Vercel Cron schedule retries stranded outbox records as a fallback; queue delivery, not Cron, is the normal dispatch path. The cron endpoint is protected by `CRON_SECRET`. Review Vercel's current Queues beta limits for the selected plan.

@@ -88,7 +88,7 @@ Run the API and worker locally with `uvicorn app.main:app --reload` (the API run
 
 ## Vercel deployment and operational limits
 
-For a Vercel deployment, set `TOMATO_DISPATCH_BACKEND=vercel`, configure `TOMATO_DATABASE_URL` (or `DATABASE_URL`/`POSTGRES_URL`) to a pooled PostgreSQL URL, enable Vercel Queues, and set `CRON_SECRET`. Vercel initializes the schema on startup. The Vercel subscriber is declared in `pyproject.toml`; do not start the continuously polling local worker in a serverless function. Normal queue delivery is immediate; the configured 15-minute Cron only republishes stranded jobs.
+For a Vercel deployment, set `TOMATO_DISPATCH_BACKEND=vercel`, configure `TOMATO_DATABASE_URL` (or `DATABASE_URL`/`POSTGRES_URL`) to a pooled PostgreSQL URL, and set `CRON_SECRET`. Vercel Queues is currently in beta on all plans. Vercel initializes the schema on startup. The Vercel subscriber is declared in `pyproject.toml`; do not start the continuously polling local worker in a serverless function. Normal queue delivery is immediate; the daily Cron only republishes stranded jobs as a fallback.
 
 ## Docker deployment
 
