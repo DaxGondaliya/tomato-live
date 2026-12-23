@@ -90,7 +90,7 @@ Set these environment variables in Vercel, never in source control:
 | `TOMATO_DATABASE_URL` | Pooled PostgreSQL connection URL from the database integration |
 | `CRON_SECRET` | A separate randomly generated value for the outbox retry endpoint |
 
-Normal dispatch is queued as soon as an order becomes `READY`. The Vercel subscriber handles rider selection and schedules the 30-second offer timeout or five-second no-rider retry. A Vercel Cron schedule retries stranded outbox records every 15 minutes as a fallback; queue delivery, not Cron, is the normal dispatch path. The cron endpoint is protected by `CRON_SECRET`. Review Vercel's current Queues beta limits for the selected plan.
+Normal dispatch is queued as soon as an order becomes `READY`. The Vercel subscriber handles rider selection and schedules the 30-second offer timeout or five-second no-rider retry. A daily Vercel Cron schedule retries stranded outbox records as a fallback; queue delivery, not Cron, is the normal dispatch path. The cron endpoint is protected by `CRON_SECRET`. Review Vercel's current Queues beta limits for the selected plan.
 
 After deployment, verify `/health`, `/docs`, evaluation actor creation, payment signing, rider offer acceptance, and SSE tracking from an incognito browser. SSE clients should reconnect because serverless function duration is bounded.
 
